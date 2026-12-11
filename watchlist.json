@@ -1,0 +1,34 @@
+{
+  "tokens": [
+    {
+      "symbol": "SOL",
+      "name": "Wrapped SOL",
+      "address": "So11111111111111111111111111111111111111112"
+    },
+    {
+      "symbol": "JUP",
+      "name": "Jupiter",
+      "address": "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN"
+    },
+    {
+      "symbol": "BONK",
+      "name": "Bonk",
+      "address": "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263"
+    },
+    {
+      "symbol": "WIF",
+      "name": "dogwifhat",
+      "address": "EKpQGSJtjMFqKZ9KQanSqYXRcF8fBopzLHYxdM65zcjm"
+    },
+    {
+      "symbol": "JTO",
+      "name": "Jito",
+      "address": "jtojtomepa8beP8AuQc6eXt5FriJwfFMwQx2v2f9mCL"
+    },
+    {
+      "symbol": "PYTH",
+      "name": "Pyth Network",
+      "address": "HZ1JovNiVvGrGNiiYvEozEVgZ58xaU3RKwX8eACQBCt3"
+    }
+  ]
+}
