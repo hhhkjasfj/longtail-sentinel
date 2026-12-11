@@ -1,0 +1,6 @@
+.env
+history.db
+dashboard.html
+reports/
+__pycache__/
+*.pyc
