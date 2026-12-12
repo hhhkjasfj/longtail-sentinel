@@ -61,6 +61,25 @@ Edit `watchlist.json` to track your own mints (ships with wSOL, JUP, BONK,
 WIF, JTO, PYTH). Snapshots and alerts accumulate in `history.db` (SQLite);
 memos and alert briefs are saved under `reports/`.
 
+## Live run (real data, 2026-12-12)
+
+Verified against the live CoinGecko Analyst API + Solana mainnet RPC on
+2026-12-12 (scores move with the market — re-run to refresh):
+
+| Token | Score | Band | Notes from the memo |
+|---|---|---|---|
+| SOL (wSOL) | 82.3 | Strong | $15.66B DEX liquidity |
+| WIF | 73.5 | Watch | |
+| BONK | 68.9 | Watch | |
+| JUP | 65.1 | Watch | $648M mcap but only $3.06M DEX liquidity (0.23% of FDV) and 64.7% top-10 share — both flagged; authorities revoked, GT Score 89.6 |
+| PYTH | 63.7 | Watch | |
+| JTO | 62.8 | Watch | |
+
+Factor coverage was 100% for every token. JUP is the instructive case:
+a large, legitimate token still lands in Watch because the sentinel
+measures *exit safety on DEX pools*, not project quality — and the memo
+says exactly which sourced numbers pulled it down.
+
 ## How the score works
 
 Deterministic, transparent rules — no black box, no LLM-invented numbers.
@@ -84,6 +103,17 @@ renormalised over the remaining weight; coverage % is always reported.
 
 **Change alerts** fire on: liquidity ±25%, top-10 concentration +5 pts,
 any authority change (critical), score-band change, |24h price| ≥ 20%.
+Alerts are deduplicated (a standing condition doesn't re-page every cron
+run), sorted critical-first, and the watch brief shows each token's score
+delta vs the previous snapshot.
+
+**Red flags** — every memo opens with a one-line verdict plus a
+worst-first red-flag list (live mint/freeze authority, honeypot flag,
+top-10 ≥ 50%, liquidity < $50k or < 1% of FDV, wash/dormant volume,
+pool < 7 days old, low GT Score, developer holdings, thin data
+coverage) and the counterweights, so a human sees *why* in five seconds
+before the sourced tables. Flags are triage heuristics on the same cited
+data; they never change the score.
 
 ## How CoinGecko API is used
 
@@ -134,7 +164,10 @@ watchlist.json ──► collect() ──► CoinGecko onchain (token / pools / 
 
 Single file (`sentinel.py`), stdlib only, defensive parsing throughout:
 any missing/renamed API field degrades to "not available from source"
-instead of crashing.
+instead of crashing. Transient failures (HTTP 429/5xx, network timeouts)
+retry with backoff honouring `Retry-After`; auth errors fail fast with an
+actionable message; a dead endpoint excludes its factors and is reported
+under "Data gaps" rather than aborting the run.
 
 ## Tests
 
@@ -142,14 +175,20 @@ instead of crashing.
 python3 -m unittest discover -s tests -v
 ```
 
-17 tests cover scoring weights/bands, live-authority zeroing, missing-data
-exclusion, and every diff/alert threshold, all against the fixtures.
+26 tests cover scoring weights/bands, live-authority zeroing, missing-data
+exclusion, every diff/alert threshold, red-flag derivation, alert
+dedupe/severity ordering, score deltas, and retry/backoff behaviour
+(429-then-success, 401 fail-fast, persistent 5xx), all against the
+fixtures — no network, no key needed.
 
 ## Screenshots
 
 Generate the dashboard with `python3 sentinel.py dashboard --mock` and
-open `dashboard.html`. Screenshots for the submission live in `docs/`
-(to be captured from the live-key run — no faked screenshots).
+open `dashboard.html` (ranked watchlist with score bars and deltas,
+red-flag chips, alert feed, per-token verdict cards). Screenshots for
+the submission live in `docs/` — capture `docs/dashboard.png` from a
+live-key run and `docs/memo.png` from a live `check` memo (no faked
+screenshots; mock captures must keep the MOCK DATA banner visible).
 
 ## Roadmap
 
