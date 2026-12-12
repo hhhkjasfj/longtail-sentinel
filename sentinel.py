@@ -33,6 +33,7 @@ import math
 import os
 import sqlite3
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -105,8 +106,13 @@ class Source:
         return f"`{self.endpoint}` @ {self.fetched_at}"
 
 class CoinGeckoClient:
-    def __init__(self, mock=False):
+    MAX_ATTEMPTS = 3          # 1 try + 2 retries on transient failures
+    RETRYABLE_HTTP = {429, 500, 502, 503, 504}
+
+    def __init__(self, mock=False, opener=None, sleep=time.sleep):
         self.mock = mock
+        self._opener = opener or urllib.request.urlopen
+        self._sleep = sleep
         self._fixtures = None
         if mock:
             path = os.path.join(ROOT, "fixtures", "mock.json")
@@ -124,6 +130,39 @@ class CoinGeckoClient:
                 "No CoinGecko key found. Set COINGECKO_API_KEY (Pro/Analyst) "
                 "or COINGECKO_DEMO_KEY (Demo), or run with --mock.")
 
+    def _request_json(self, req):
+        """GET/POST JSON with retry+backoff on transient failures.
+
+        Retries HTTP 429/5xx and network timeouts (honouring Retry-After,
+        capped at 30s); auth/other 4xx fail fast with an actionable message.
+        Returns (data, error) — exactly one is not None. Never raises, so a
+        single dead endpoint degrades one factor instead of the whole run.
+        """
+        last = None
+        for attempt in range(self.MAX_ATTEMPTS):
+            try:
+                with self._opener(req, timeout=30) as resp:
+                    return json.loads(resp.read().decode()), None
+            except urllib.error.HTTPError as e:
+                if e.code in (401, 403):
+                    return None, (f"HTTP {e.code} auth/permission — check the API key "
+                                  "and plan access for this endpoint")
+                if e.code == 404:
+                    return None, "HTTP 404 — token/endpoint not found on this network"
+                last = (f"HTTP {e.code} rate-limited" if e.code == 429
+                        else f"HTTP {e.code} server error")
+                if e.code not in self.RETRYABLE_HTTP:
+                    return None, last
+                wait = min(fnum(e.headers.get("Retry-After")) or 2 ** attempt, 30)
+            except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+                last = f"network error ({type(e).__name__}: {e})"
+                wait = 2 ** attempt
+            except ValueError as e:  # malformed JSON body
+                return None, f"unparseable JSON response ({e})"
+            if attempt < self.MAX_ATTEMPTS - 1:
+                self._sleep(wait)
+        return None, f"{last} — gave up after {self.MAX_ATTEMPTS} attempts"
+
     def _get(self, path, params=None):
         endpoint = "GET " + path
         if params:
@@ -138,11 +177,8 @@ class CoinGeckoClient:
             "accept": "application/json",
             "user-agent": "longtail-sentinel/1.0",
         })
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return Source(endpoint, json.loads(resp.read().decode()))
-        except (urllib.error.URLError, ValueError, TimeoutError) as e:
-            return Source(endpoint, None, error=f"{type(e).__name__}: {e}")
+        data, error = self._request_json(req)
+        return Source(endpoint, data, error=error)
 
     def _mock_lookup(self, kind, address):
         tok = (self._fixtures.get("tokens") or {}).get(address) or {}
@@ -207,11 +243,12 @@ class CoinGeckoClient:
             "content-type": "application/json",
             "user-agent": "longtail-sentinel/1.0",
         })
-        try:
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                return Source(endpoint, json.loads(resp.read().decode()))
-        except (urllib.error.URLError, ValueError, TimeoutError) as e:
-            return Source(endpoint, None, error=f"{type(e).__name__}: {e}")
+        data, error = self._request_json(req)
+        if error is None and isinstance(data, dict) and data.get("error"):
+            rpc_err = data["error"]
+            msg = rpc_err.get("message") if isinstance(rpc_err, dict) else rpc_err
+            return Source(endpoint, None, error=f"Solana RPC error: {msg}")
+        return Source(endpoint, data, error=error)
 
 # ---------------------------------------------------------------- extraction
 
@@ -455,6 +492,100 @@ def band(total):
         return "Risky"
     return "Critical"
 
+SEVERITY_RANK = {"critical": 0, "high": 1, "medium": 2, "info": 3}
+
+def red_flags(s):
+    """One-glance risk summary derived from the same sourced snapshot.
+
+    Returns [{severity, text}] sorted worst-first. These are triage
+    heuristics layered on top of the score — they never change it, and
+    every claim is a value already cited in the memo tables below.
+    """
+    flags = []
+    def add(sev, text):
+        flags.append({"severity": sev, "text": text})
+    for key, label in [("mint_authority", "Mint"), ("freeze_authority", "Freeze")]:
+        v = s.get(key, "unknown")
+        if v not in (None, "unknown"):
+            add("critical", f"{label} authority is LIVE ({v}) — supply can be "
+                            "minted/frozen by one key")
+        elif v == "unknown":
+            add("medium", f"{label} authority unverified (RPC unavailable)")
+    if s.get("is_honeypot") is True:
+        add("critical", "CoinGecko flags this token as a honeypot")
+    top10 = s.get("top10_pct")
+    if top10 is not None:
+        if top10 >= 50:
+            add("high", f"Top-10 wallets hold {top10:.1f}% of supply — exit "
+                        "liquidity can be overwhelmed by one seller "
+                        "(may include CEX/treasury wallets)")
+        elif top10 >= 35:
+            add("medium", f"Top-10 wallets hold {top10:.1f}% of supply")
+    liq, fdv, vol = s.get("liquidity_usd"), s.get("fdv_usd"), s.get("volume24_usd")
+    if liq is not None and liq < 50_000:
+        add("high", f"DEX liquidity is only {fmt_usd(liq)} — thin exit, "
+                    "large slippage/manipulation risk")
+    if liq is not None and fdv:
+        ratio = liq / fdv * 100
+        if ratio < 1:
+            add("high", f"Liquidity is {ratio:.2f}% of FDV — valuation rests "
+                        "on very little real pool depth")
+        elif ratio < 5:
+            add("medium", f"Liquidity is {ratio:.2f}% of FDV")
+    if vol is not None and liq:
+        r = vol / liq
+        if r > 3:
+            add("medium", f"24h volume is {r:.1f}x liquidity — churn/wash pattern")
+        elif r < 0.01:
+            add("medium", "24h volume under 1% of liquidity — pool looks dormant")
+    age = s.get("oldest_pool_days")
+    if age is not None and age < 7:
+        add("high", f"Oldest pool is only {age} day(s) old — unproven, "
+                    "classic rug window")
+    elif age is not None and age < 30:
+        add("medium", f"Oldest pool is {age} days old")
+    gt = s.get("gt_score")
+    if gt is not None and gt < 50:
+        add("medium", f"GT Score is low ({gt:.1f}/100)")
+    dev = s.get("developer_holding_pct")
+    if dev is not None and dev >= 10:
+        add("high", f"Developer wallets hold {dev:.1f}% of supply")
+    cov = s.get("score", {}).get("coverage_pct", 100)
+    if cov < 80:
+        add("medium", f"Only {cov}% of scoring weight had data — treat the "
+                      "score as provisional")
+    flags.sort(key=lambda f: SEVERITY_RANK[f["severity"]])
+    return flags
+
+def green_flags(s):
+    """Counterweights, so the memo reads balanced rather than alarmist."""
+    out = []
+    if s.get("mint_authority") is None and s.get("freeze_authority") is None:
+        out.append("Mint + freeze authorities both revoked on-chain (verified via RPC)")
+    if (s.get("gt_score") or 0) >= 80:
+        out.append(f"GT Score {s['gt_score']:.1f}/100")
+    if (s.get("liquidity_usd") or 0) >= 1_000_000:
+        out.append(f"DEX liquidity {fmt_usd(s['liquidity_usd'])}")
+    if (s.get("oldest_pool_days") or 0) >= 365:
+        out.append(f"Oldest pool survived {s['oldest_pool_days']} days")
+    if (s.get("holder_count") or 0) >= 50_000:
+        out.append(f"{s['holder_count']:,} holders")
+    return out
+
+def verdict_line(s):
+    sc = s["score"]
+    flags = red_flags(s)
+    worst = flags[0]["severity"] if flags else None
+    if sc["total"] is None:
+        return "Insufficient data to score — see data gaps below."
+    if worst == "critical":
+        return (f"{sc['band']} ({sc['total']}/100) but a critical red flag is "
+                "present — read it before anything else.")
+    if not flags:
+        return f"{sc['band']} ({sc['total']}/100), no red flags tripped."
+    return (f"{sc['band']} ({sc['total']}/100) with {len(flags)} red flag(s) "
+            f"(worst: {worst}) — details below.")
+
 # ---------------------------------------------------------------- diff / alerts
 
 THRESHOLDS = {"liquidity_pct": 25.0, "concentration_pts": 5.0,
@@ -504,6 +635,27 @@ def diff_snapshots(prev, cur):
             "severity": "medium"})
     return alerts
 
+def dedupe_alerts(alerts):
+    """Collapse repeats (same token+kind, e.g. re-fired every cron run)
+    keeping the worst severity, then sort critical → info so the brief
+    leads with what matters. Order within a severity is stable."""
+    best = {}
+    for a in alerts:
+        key = (a["symbol"], a["kind"], a["detail"])
+        if key not in best or SEVERITY_RANK[a["severity"]] < SEVERITY_RANK[best[key]["severity"]]:
+            best[key] = a
+    return sorted(best.values(), key=lambda a: SEVERITY_RANK[a["severity"]])
+
+def score_delta(prev, cur):
+    """(delta, arrow) vs previous snapshot, or (None, '—') without history."""
+    if not prev:
+        return None, "—"
+    a, b = prev.get("score", {}).get("total"), cur.get("score", {}).get("total")
+    if a is None or b is None:
+        return None, "—"
+    d = round(b - a, 1)
+    return d, ("▲" if d > 0 else "▼" if d < 0 else "■")
+
 # ---------------------------------------------------------------- storage
 
 DB_PATH = os.path.join(ROOT, "history.db")
@@ -550,6 +702,14 @@ def history(conn, address, limit=30):
         " WHERE address=? ORDER BY id DESC LIMIT ?", (address, limit)).fetchall()
     return list(reversed(rows))
 
+def already_alerted(conn, address, alert):
+    """True if this exact alert was recorded before — a standing condition
+    (e.g. price still -25%) should not re-page on every cron run."""
+    row = conn.execute(
+        "SELECT 1 FROM alerts WHERE address=? AND kind=? AND detail=? LIMIT 1",
+        (address, alert["kind"], alert["detail"])).fetchone()
+    return row is not None
+
 def recent_alerts(conn, limit=30):
     return conn.execute(
         "SELECT fetched_at,symbol,kind,severity,detail FROM alerts"
@@ -569,6 +729,22 @@ def memo_markdown(snap, comparables=None):
     lines.append(f"- **Sentinel score: {sc['total'] if sc['total'] is not None else NA}"
                  f" / 100 — {sc['band']}** "
                  f"(factor coverage {sc['coverage_pct']}% of weight)")
+    lines.append("")
+    lines.append("## Verdict & red flags")
+    lines.append("")
+    lines.append(f"**{verdict_line(snap)}**")
+    lines.append("")
+    flags = red_flags(snap)
+    if flags:
+        for f in flags:
+            lines.append(f"- 🔴 **[{f['severity']}]** {f['text']}")
+    else:
+        lines.append("- ✅ No red flags tripped (authorities, concentration, "
+                     "liquidity depth, pool age, GT Score all within bounds).")
+    greens = green_flags(snap)
+    if greens:
+        lines.append("")
+        lines.append("Counterweights: " + "; ".join(greens) + ".")
     lines.append("")
     lines.append("## Market snapshot (every figure sourced)")
     lines.append("")
@@ -639,18 +815,22 @@ def memo_markdown(snap, comparables=None):
                  "Not financial advice; a score is a triage signal, not a verdict.")
     return "\n".join(lines) + "\n"
 
-def alert_brief(snaps, all_alerts, mock):
+def alert_brief(snaps, all_alerts, mock, prevs=None):
+    prevs = prevs or {}
     tag = " **[MOCK DATA — fixture, not live]**" if mock else ""
     lines = [f"# Sentinel watch brief — {now_iso()}{tag}", ""]
-    lines.append("| Token | Score | Band | Price | Liquidity | Top-10 |")
-    lines.append("|---|---|---|---|---|---|")
+    lines.append("| Token | Score | Δ vs prev | Band | Price | Liquidity | Top-10 | Flags |")
+    lines.append("|---|---|---|---|---|---|---|---|")
     for s in snaps:
         top10 = f"{s['top10_pct']:.1f}%" if s['top10_pct'] is not None else NA
+        d, arrow = score_delta(prevs.get(s["address"]), s)
+        delta = "—" if d is None else f"{arrow} {d:+.1f}"
+        nflags = len(red_flags(s))
         lines.append(f"| {s.get('symbol') or s['address'][:8]}"
-                     f" | {s['score']['total']} | {s['score']['band']}"
+                     f" | {s['score']['total']} | {delta} | {s['score']['band']}"
                      f" | {fmt_price(s['price_usd'])}"
                      f" | {fmt_usd(s['liquidity_usd'])}"
-                     f" | {top10} |")
+                     f" | {top10} | {nflags} |")
     lines.append("")
     if all_alerts:
         lines.append(f"## ⚠ {len(all_alerts)} change alert(s) since last snapshot")
@@ -678,55 +858,110 @@ def sparkline(values, w=120, h=28):
             f'<polyline points="{pts}" fill="none" stroke="#4ade80"'
             f' stroke-width="1.6"/></svg>')
 
-def dashboard_html(snaps, conn, mock):
+def _bar(pct, cls=""):
+    pct = clamp(pct or 0, 0, 100)
+    return (f"<div class='bar'><div class='fill {cls}' "
+            f"style='width:{pct:.0f}%'></div></div>")
+
+def dashboard_html(snaps, conn, mock, prevs=None):
     esc = html.escape
-    tag = ' <span class="mock">MOCK DATA</span>' if mock else ""
+    prevs = prevs or {}
+    tag = ' <span class="mock">MOCK DATA — fixture, not live</span>' if mock else ""
     rows, cards = [], []
-    for s in snaps:
+    for s in sorted(snaps, key=lambda x: x["score"]["total"] or -1, reverse=True):
         hist = history(conn, s["address"])
         sc = s["score"]
         top10 = f"{s['top10_pct']:.1f}%" if s['top10_pct'] is not None else NA
+        d, arrow = score_delta(prevs.get(s["address"]), s)
+        delta = "<span class='muted'>—</span>" if d is None else (
+            f"<span class='{'up' if d > 0 else 'down' if d < 0 else 'muted'}'>"
+            f"{arrow} {d:+.1f}</span>")
+        flags = red_flags(s)
+        worst = flags[0]["severity"] if flags else None
+        flag_cell = (f"<span class='chip sev-{worst}'>{len(flags)} ⚑</span>"
+                     if flags else "<span class='chip ok'>0 ⚑</span>")
         rows.append(
             f"<tr><td><b>{esc(str(s.get('symbol') or '?'))}</b>"
             f"<div class='muted'>{esc(str(s.get('name') or ''))}</div></td>"
-            f"<td class='score band-{sc['band']}'>{sc['total']}</td>"
-            f"<td>{sc['band']}</td><td>{fmt_price(s['price_usd'])}</td>"
+            f"<td class='score band-{sc['band']}'>{sc['total']}"
+            f"{_bar(sc['total'], 'band-bg-' + sc['band'])}</td>"
+            f"<td>{delta}</td><td>{sc['band']}</td>"
+            f"<td>{fmt_price(s['price_usd'])}</td>"
             f"<td>{fmt_usd(s['liquidity_usd'])}</td>"
-            f"<td>{top10}</td>"
+            f"<td>{top10}</td><td>{flag_cell}</td>"
             f"<td>{sparkline([r[1] for r in hist])}</td></tr>")
         fr = "".join(
             f"<tr><td>{esc(f['name'])}</td>"
-            f"<td>{NA if f['points'] is None else str(f['points'])+' / '+str(f['weight'])}</td>"
+            f"<td>{NA if f['points'] is None else str(f['points'])+' / '+str(f['weight'])}"
+            f"{'' if f['points'] is None else _bar(f['points'] / f['weight'] * 100)}</td>"
             f"<td>{esc(str(f['raw']))}</td></tr>" for f in sc["factors"])
-        cards.append(f"<section class='card'><h3>{esc(str(s.get('symbol') or '?'))}"
-                     f" — {sc['total']} / 100 ({sc['band']}, coverage {sc['coverage_pct']}%)</h3>"
-                     f"<div class='muted'>{esc(s['address'])}</div>"
-                     f"<table>{fr}</table></section>")
+        flag_html = "".join(
+            f"<li><span class='sev-{f['severity']}'>[{f['severity']}]</span> "
+            f"{esc(f['text'])}</li>" for f in flags) or \
+            "<li class='muted'>No red flags tripped.</li>"
+        greens = green_flags(s)
+        green_html = ("<p class='muted'>Counterweights: "
+                      + esc("; ".join(greens)) + ".</p>") if greens else ""
+        cards.append(
+            f"<section class='card'><h3>{esc(str(s.get('symbol') or '?'))}"
+            f" — {sc['total']} / 100 ({sc['band']}, coverage {sc['coverage_pct']}%)</h3>"
+            f"<p><b>{esc(verdict_line(s))}</b></p>"
+            f"<div class='muted mono'>{esc(s['address'])}</div>"
+            f"<ul class='flags'>{flag_html}</ul>{green_html}"
+            f"<table>{fr}</table></section>")
     alerts = recent_alerts(conn)
     feed = "".join(f"<li><span class='sev-{esc(a[3])}'>[{esc(a[3])}]</span> "
                    f"<b>{esc(a[1] or '')}</b> {esc(a[4])}"
                    f" <span class='muted'>{esc(a[0])}</span></li>"
                    for a in alerts) or "<li class='muted'>No alerts recorded yet.</li>"
+    totals = [s["score"]["total"] for s in snaps if s["score"]["total"] is not None]
+    avg = f"{sum(totals)/len(totals):.1f}" if totals else NA
+    n_flags = sum(len(red_flags(s)) for s in snaps)
+    stats = (f"<div class='stats'>"
+             f"<div class='stat'><b>{len(snaps)}</b><span>tokens watched</span></div>"
+             f"<div class='stat'><b>{avg}</b><span>average score</span></div>"
+             f"<div class='stat'><b>{n_flags}</b><span>red flags</span></div>"
+             f"<div class='stat'><b>{len(alerts)}</b><span>alerts on record</span></div>"
+             f"</div>")
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Longtail Sentinel</title><style>
-body{{background:#0b0f14;color:#e5e7eb;font-family:system-ui,sans-serif;margin:2rem auto;max-width:1080px;padding:0 1rem}}
-table{{border-collapse:collapse;width:100%;margin:.6rem 0}}td,th{{border-bottom:1px solid #1f2937;padding:.45rem .6rem;text-align:left}}
-.muted{{color:#9ca3af;font-size:.85em}}.mock{{background:#b45309;color:#fff;padding:.15rem .5rem;border-radius:.4rem;font-size:.8em}}
-.score{{font-size:1.3em;font-weight:700}}.band-Strong{{color:#4ade80}}.band-Watch{{color:#facc15}}
-.band-Risky{{color:#fb923c}}.band-Critical{{color:#f87171}}
-.card{{background:#111827;border:1px solid #1f2937;border-radius:.7rem;padding:1rem;margin:1rem 0}}
+body{{background:#0b0f14;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif;margin:2rem auto;max-width:1080px;padding:0 1rem;line-height:1.45}}
+h1{{margin-bottom:.2rem}}h2{{margin-top:2rem;border-bottom:1px solid #1f2937;padding-bottom:.3rem}}
+table{{border-collapse:collapse;width:100%;margin:.6rem 0}}td,th{{border-bottom:1px solid #1f2937;padding:.45rem .6rem;text-align:left;vertical-align:top}}
+.muted{{color:#9ca3af;font-size:.85em}}.mono{{font-family:ui-monospace,monospace;font-size:.8em;word-break:break-all}}
+.mock{{background:#b45309;color:#fff;padding:.15rem .5rem;border-radius:.4rem;font-size:.75em;vertical-align:middle}}
+.score{{font-size:1.25em;font-weight:700;min-width:5.5rem}}
+.band-Strong{{color:#4ade80}}.band-Watch{{color:#facc15}}.band-Risky{{color:#fb923c}}.band-Critical{{color:#f87171}}
+.band-bg-Strong{{background:#4ade80}}.band-bg-Watch{{background:#facc15}}.band-bg-Risky{{background:#fb923c}}.band-bg-Critical{{background:#f87171}}
+.bar{{background:#1f2937;border-radius:.3rem;height:.35rem;margin-top:.3rem;min-width:4rem}}
+.bar .fill{{background:#60a5fa;border-radius:.3rem;height:100%}}
+.stats{{display:flex;gap:.8rem;flex-wrap:wrap;margin:1rem 0}}
+.stat{{background:#111827;border:1px solid #1f2937;border-radius:.7rem;padding:.7rem 1.1rem;display:flex;flex-direction:column}}
+.stat b{{font-size:1.5em}}.stat span{{color:#9ca3af;font-size:.8em}}
+.card{{background:#111827;border:1px solid #1f2937;border-radius:.7rem;padding:1rem 1.2rem;margin:1rem 0}}
+.chip{{border:1px solid #374151;border-radius:1rem;padding:.05rem .55rem;font-size:.85em;white-space:nowrap}}
+.chip.ok{{color:#4ade80}}
 .sev-critical,.sev-high{{color:#f87171}}.sev-medium{{color:#facc15}}.sev-info{{color:#60a5fa}}
-a{{color:#60a5fa}}</style></head><body>
+.up{{color:#4ade80}}.down{{color:#f87171}}
+ul.flags{{margin:.5rem 0;padding-left:1.2rem}}
+a{{color:#60a5fa}}footer{{margin-top:2.5rem;border-top:1px solid #1f2937;padding-top:.8rem}}
+@media(max-width:640px){{body{{margin:1rem auto}}td,th{{padding:.35rem .4rem}}}}
+</style></head><body>
 <h1>🛰 Longtail Sentinel{tag}</h1>
 <p class="muted">Autonomous Solana watchlist sentinel — re-scores tokens and reports
-what changed. Generated {now_iso()} UTC. Higher score = safer (deterministic rules).</p>
-<h2>Watchlist</h2>
-<table><tr><th>Token</th><th>Score</th><th>Band</th><th>Price</th><th>Liquidity</th>
-<th>Top-10</th><th>Score history</th></tr>{''.join(rows)}</table>
+what changed. Generated {now_iso()} UTC. Higher score = safer (deterministic,
+fully sourced rules; red flags are triage heuristics on the same data).</p>
+{stats}
+<h2>Watchlist (ranked)</h2>
+<table><tr><th>Token</th><th>Score</th><th>Δ prev</th><th>Band</th><th>Price</th>
+<th>Liquidity</th><th>Top-10</th><th>Flags</th><th>Score history</th></tr>{''.join(rows)}</table>
 <h2>Alert feed</h2><ul>{feed}</ul>
-<h2>Factor breakdown</h2>{''.join(cards)}
+<h2>Token cards — verdict, red flags, factor breakdown</h2>{''.join(cards)}
 <footer class="muted">Data provided by <a href="https://www.coingecko.com">CoinGecko</a>
-(onchain endpoints) and Solana mainnet JSON-RPC. Not financial advice.</footer>
+(onchain endpoints) and Solana mainnet JSON-RPC (mint/freeze authority read
+directly from chain). Every figure in the underlying memos cites its source
+endpoint + timestamp. Not financial advice.</footer>
 </body></html>"""
 
 # ---------------------------------------------------------------- commands
@@ -775,18 +1010,20 @@ def run_watch(client):
     snaps = [collect(client, t["address"]) for t in load_watchlist()]
     if client.mock and not any(last_snapshot(conn, s["address"]) for s in snaps):
         seed_mock_previous(conn, snaps)
-    all_alerts = []
+    all_alerts, prevs = [], {}
     for s in snaps:
         prev = last_snapshot(conn, s["address"])
-        alerts = diff_snapshots(prev, s)
+        prevs[s["address"]] = prev
+        alerts = [a for a in diff_snapshots(prev, s)
+                  if not already_alerted(conn, s["address"], a)]
         all_alerts.extend(alerts)
         save_snapshot(conn, s)
         save_alerts(conn, s, alerts)
-    return snaps, all_alerts, conn
+    return snaps, dedupe_alerts(all_alerts), conn, prevs
 
 def cmd_watch(client):
-    snaps, alerts, _ = run_watch(client)
-    text = alert_brief(snaps, alerts, client.mock)
+    snaps, alerts, _, prevs = run_watch(client)
+    text = alert_brief(snaps, alerts, client.mock, prevs)
     print(text)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = save_report(f"alerts-{stamp}.md", text)
@@ -794,10 +1031,10 @@ def cmd_watch(client):
     return 0
 
 def cmd_dashboard(client):
-    snaps, _, conn = run_watch(client)
+    snaps, _, conn, prevs = run_watch(client)
     out = os.path.join(ROOT, "dashboard.html")
     with open(out, "w", encoding="utf-8") as fh:
-        fh.write(dashboard_html(snaps, conn, client.mock))
+        fh.write(dashboard_html(snaps, conn, client.mock, prevs))
     print(f"[saved] {out}" + (" [MOCK DATA]" if client.mock else ""))
     return 0
 
