@@ -70,10 +70,10 @@ Verified against the live CoinGecko Analyst API + Solana mainnet RPC on
 |---|---|---|---|
 | SOL (wSOL) | 82.3 | Strong | $15.66B DEX liquidity |
 | WIF | 73.5 | Watch | |
-| BONK | 68.9 | Watch | |
-| JUP | 65.1 | Watch | $648M mcap but only $3.06M DEX liquidity (0.23% of FDV) and 64.7% top-10 share — both flagged; authorities revoked, GT Score 89.6 |
-| PYTH | 63.7 | Watch | |
-| JTO | 62.8 | Watch | |
+| BONK | 68.7 | Watch | |
+| JUP | 65.3 | Watch | $646M mcap but only $3.11M DEX liquidity (0.23% of FDV) and 64.7% top-10 share — both flagged; authorities revoked, GT Score 89.6 |
+| PYTH | 64.0 | Watch | |
+| JTO | 62.6 | Watch | |
 
 Factor coverage was 100% for every token. JUP is the instructive case:
 a large, legitimate token still lands in Watch because the sentinel
@@ -183,12 +183,15 @@ fixtures — no network, no key needed.
 
 ## Screenshots
 
-Generate the dashboard with `python3 sentinel.py dashboard --mock` and
-open `dashboard.html` (ranked watchlist with score bars and deltas,
-red-flag chips, alert feed, per-token verdict cards). Screenshots for
-the submission live in `docs/` — capture `docs/dashboard.png` from a
-live-key run and `docs/memo.png` from a live `check` memo (no faked
-screenshots; mock captures must keep the MOCK DATA banner visible).
+Live-data captures from 2026-12-12 (real CoinGecko + Solana RPC data,
+not mock):
+
+![Dashboard — ranked watchlist with score bars, bands, liquidity, top-10 share and red-flag counts](docs/dashboard.png)
+
+![JUP deep-dive memo — verdict, red flags and the 9-factor score breakdown](docs/memo.png)
+
+Generate your own with `python3 sentinel.py dashboard` (live key) or
+`--mock` (fixture data, banner-labelled) and open `dashboard.html`.
 
 ## Roadmap
 
