@@ -129,5 +129,114 @@ class TestExtraction(unittest.TestCase):
         self.assertIn("/onchain/networks/solana/tokens/", text)
 
 
+class TestRedFlags(unittest.TestCase):
+    def test_live_authority_is_critical_flag(self):
+        snap = mock_snap()
+        snap["mint_authority"] = "SomeLiveAuthority1111111111111111111111111"
+        flags = S.red_flags(snap)
+        self.assertEqual(flags[0]["severity"], "critical")
+        self.assertIn("LIVE", flags[0]["text"])
+        self.assertIn("critical red flag", S.verdict_line(snap))
+
+    def test_concentration_and_thin_ratio_flagged(self):
+        snap = mock_snap()
+        snap["top10_pct"] = 64.7          # like live JUP 2026-12-12
+        snap["liquidity_usd"] = 3_060_000
+        snap["fdv_usd"] = 1_340_000_000   # 0.23% of FDV
+        texts = " ".join(f["text"] for f in S.red_flags(snap))
+        self.assertIn("64.7%", texts)
+        self.assertIn("0.23% of FDV", texts)
+
+    def test_healthy_snapshot_few_flags_and_greens(self):
+        snap = mock_snap()
+        snap.update(top10_pct=12.0, liquidity_usd=50_000_000,
+                    fdv_usd=200_000_000, volume24_usd=5_000_000,
+                    oldest_pool_days=900, gt_score=92.0)
+        snap["score"] = S.score(snap)
+        self.assertEqual(S.red_flags(snap), [])
+        self.assertTrue(any("revoked" in g for g in S.green_flags(snap)))
+        self.assertIn("no red flags", S.verdict_line(snap))
+
+    def test_memo_has_verdict_section(self):
+        text = S.memo_markdown(mock_snap())
+        self.assertIn("## Verdict & red flags", text)
+
+
+class TestAlertHygiene(unittest.TestCase):
+    def test_dedupe_and_severity_sort(self):
+        alerts = [
+            {"symbol": "JUP", "kind": "price24", "detail": "x", "severity": "medium"},
+            {"symbol": "JUP", "kind": "price24", "detail": "x", "severity": "medium"},
+            {"symbol": "JUP", "kind": "authority", "detail": "y", "severity": "critical"},
+            {"symbol": "SOL", "kind": "liquidity", "detail": "z", "severity": "info"},
+        ]
+        out = S.dedupe_alerts(alerts)
+        self.assertEqual(len(out), 3)
+        self.assertEqual([a["severity"] for a in out],
+                         ["critical", "medium", "info"])
+
+    def test_score_delta(self):
+        cur = mock_snap()
+        prev = copy.deepcopy(cur)
+        prev["score"] = dict(prev["score"], total=cur["score"]["total"] - 4.2)
+        d, arrow = S.score_delta(prev, cur)
+        self.assertEqual((d, arrow), (4.2, "▲"))
+        self.assertEqual(S.score_delta(None, cur), (None, "—"))
+
+
+class _FakeResp:
+    def __init__(self, body=b'{"ok": true}'):
+        self._body = body
+    def read(self):
+        return self._body
+    def __enter__(self):
+        return self
+    def __exit__(self, *a):
+        return False
+
+
+class TestRetry(unittest.TestCase):
+    def _client(self, opener):
+        c = S.CoinGeckoClient.__new__(S.CoinGeckoClient)
+        c.mock, c._opener, c._sleep = False, opener, lambda s: None
+        c.base, c.header = "https://example.invalid", ("x-test", "k")
+        return c
+
+    def test_429_then_success_retries(self):
+        import urllib.error
+        calls = []
+        def opener(req, timeout=None):
+            calls.append(1)
+            if len(calls) < 3:
+                raise urllib.error.HTTPError(req.full_url, 429, "slow down",
+                                             {"Retry-After": "1"}, None)
+            return _FakeResp()
+        data, err = self._client(opener)._request_json(
+            S.urllib.request.Request("https://example.invalid/x"))
+        self.assertEqual((data, err), ({"ok": True}, None))
+        self.assertEqual(len(calls), 3)
+
+    def test_401_fails_fast_with_hint(self):
+        import urllib.error
+        calls = []
+        def opener(req, timeout=None):
+            calls.append(1)
+            raise urllib.error.HTTPError(req.full_url, 401, "no", {}, None)
+        data, err = self._client(opener)._request_json(
+            S.urllib.request.Request("https://example.invalid/x"))
+        self.assertIsNone(data)
+        self.assertIn("check the API key", err)
+        self.assertEqual(len(calls), 1)  # no retry on auth errors
+
+    def test_persistent_5xx_gives_up_cleanly(self):
+        import urllib.error
+        def opener(req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 503, "down", {}, None)
+        data, err = self._client(opener)._request_json(
+            S.urllib.request.Request("https://example.invalid/x"))
+        self.assertIsNone(data)
+        self.assertIn("gave up after 3 attempts", err)
+
+
 if __name__ == "__main__":
     unittest.main()
